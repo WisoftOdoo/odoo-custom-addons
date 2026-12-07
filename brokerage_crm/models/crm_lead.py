@@ -760,6 +760,15 @@ class CrmLead(models.Model):
         candidate_keys = list(candidate_keys)
         for offset in range(0, len(candidate_keys), 1000):
             batch_keys = candidate_keys[offset:offset + 1000]
+            # Keep the same transaction-level serialization used by normal
+            # creates, but acquire the locks once per import batch.
+            self.env.cr.execute(
+                """
+                    SELECT pg_advisory_xact_lock(hashtext(identity_key))
+                      FROM unnest(%s::text[]) AS keys(identity_key)
+                """,
+                [batch_keys],
+            )
             existing_keys.update(
                 lead_model.search(
                     [("brokerage_deduplication_key", "in", batch_keys)]
@@ -771,7 +780,13 @@ class CrmLead(models.Model):
                 _logger.info("Skipping duplicate manual import row: %s", name)
                 continue
             filtered_data.append(row)
-        return super().load(fields, filtered_data)
+        # The batch has already been checked against stored identity keys and
+        # de-duplicated in memory. Mark this specific import call so create()
+        # does not repeat one advisory-lock/search pair for every row.
+        return super(
+            CrmLead,
+            self.with_context(brokerage_bulk_prefiltered=True),
+        ).load(fields, filtered_data)
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -779,6 +794,9 @@ class CrmLead(models.Model):
         # mapper because it is readonly.  ``brokerage_import_created_on`` is
         # the writable Excel column; it is copied only for manual imports.
         import_file = self.env.context.get("import_file")
+        bulk_prefiltered = self.env.context.get(
+            "brokerage_bulk_prefiltered"
+        )
         round_robin_flags = []
         explicit_team_flags = []
         campaign_policy_ids = []
@@ -850,18 +868,22 @@ class CrmLead(models.Model):
                     raise ValidationError(_(
                         "Enter a valid phone number or email address."
                     ))
-                # Serialize manual submissions with API webhooks carrying the
-                # same customer identity, preventing a race-created duplicate.
-                self.env.cr.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                    [duplicate_key],
-                )
-                duplicate = self._brokerage_find_duplicate_by_contact(
-                    email,
-                    phone,
-                    duplicate_key=duplicate_key,
-                    company=company,
-                )
+                # The import load() path performs one batched duplicate
+                # lookup before create(). Keep the lock/search safety check
+                # for ordinary/API/form creates, but do not repeat it for
+                # every row of an already validated import batch.
+                duplicate = False
+                if not (bulk_manual_import and bulk_prefiltered):
+                    self.env.cr.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                        [duplicate_key],
+                    )
+                    duplicate = self._brokerage_find_duplicate_by_contact(
+                        email,
+                        phone,
+                        duplicate_key=duplicate_key,
+                        company=company,
+                    )
                 if duplicate or duplicate_key in batch_contact_keys:
                     if import_file and vals.get("assignment_type") == "manual":
                         vals["_brokerage_skip_bulk_duplicate"] = True
